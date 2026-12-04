@@ -38,6 +38,32 @@ func tr(_ en: String, _ ru: String, _ uk: String) -> String {
     }
 }
 
+// MARK: - Тема
+
+enum Theme: String, CaseIterable, Identifiable {
+    case system, light, dark, black
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .system: return tr("System", "Системная", "Системна")
+        case .light:  return tr("Light", "Светлая", "Світла")
+        case .dark:   return tr("Dark", "Тёмная", "Темна")
+        case .black:  return tr("Black", "Чёрная", "Чорна")
+        }
+    }
+    static var saved: Theme {
+        Theme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .system
+    }
+    /// Застосовує вигляд до всього застосунку (popover і вікно налаштувань)
+    func apply() {
+        switch self {
+        case .system:        NSApplication.shared.appearance = nil
+        case .light:         NSApplication.shared.appearance = NSAppearance(named: .aqua)
+        case .dark, .black:  NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 // MARK: - Моделі
 
 struct HostConfig: Codable, Identifiable, Hashable {
@@ -141,6 +167,13 @@ final class AppModel: ObservableObject {
     @Published var lang: Lang = Lang.current {
         didSet { UserDefaults.standard.set(lang.rawValue, forKey: "lang") }
     }
+    @Published var theme: Theme = Theme.saved {
+        didSet {
+            UserDefaults.standard.set(theme.rawValue, forKey: "theme")
+            theme.apply()
+        }
+    }
+    private var lastRepeat: [UUID: Date] = [:]
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled {
         didSet {
             if launchAtLogin { try? SMAppService.mainApp.register() }
@@ -163,6 +196,9 @@ final class AppModel: ObservableObject {
             "sound": false,
             "showRTT": false,
             "anyDown": true,
+            "repeatSound": true,
+            "repeatEvery": 30.0,
+            "downSound": "Basso",
         ])
         if let data = defaults.data(forKey: "hosts"),
            let saved = try? JSONDecoder().decode([HostConfig].self, from: data) {
@@ -174,6 +210,7 @@ final class AppModel: ObservableObject {
             ]
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
+        theme.apply()
         restart()
     }
 
@@ -262,13 +299,18 @@ final class AppModel: ObservableObject {
         }
 
         let label = host.name.isEmpty ? host.address : host.name
+        if st.state == .down && prev == .down {
+            repeatDownSound(host.id)
+        }
         if st.state == .down && prev != .down {
             st.downSince = Date()
+            lastRepeat[host.id] = Date()
             alert(title: "🔴 \(label) " + tr("is down", "недоступен", "недоступний"),
                   body: host.address, good: false)
         } else if prev == .down && st.state != .down {
             let d = st.downSince.map { Date().timeIntervalSince($0) } ?? 0
             st.downSince = nil
+            lastRepeat[host.id] = nil
             alert(title: "🟢 \(label) " + tr("is back up", "снова доступен", "знову доступний"),
                   body: tr("Was down for: ", "Был недоступен: ", "Був недоступний: ") + fmtDuration(d),
                   good: true)
@@ -285,7 +327,23 @@ final class AppModel: ObservableObject {
                 UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
         }
         if defaults.bool(forKey: "sound") {
-            NSSound(named: NSSound.Name(good ? "Glass" : "Basso"))?.play()
+            if good { NSSound(named: NSSound.Name("Glass"))?.play() }
+            else { playDownSound() }
+        }
+    }
+
+    private func playDownSound() {
+        let name = defaults.string(forKey: "downSound") ?? "Basso"
+        NSSound(named: NSSound.Name(name))?.play()
+    }
+
+    /// Поки хост лежить — повторює звук кожні N секунд
+    private func repeatDownSound(_ id: UUID) {
+        guard defaults.bool(forKey: "sound"), defaults.bool(forKey: "repeatSound") else { return }
+        let every = max(5, defaults.double(forKey: "repeatEvery"))
+        if Date().timeIntervalSince(lastRepeat[id] ?? .distantPast) >= every {
+            lastRepeat[id] = Date()
+            playDownSound()
         }
     }
 
@@ -528,6 +586,7 @@ struct PopoverView: View {
         }
         .padding(14)
         .frame(width: 420)
+        .background(model.theme == .black ? Color.black : Color.clear)
     }
 }
 
@@ -542,6 +601,9 @@ struct SettingsView: View {
     @AppStorage("sound") private var sound = false
     @AppStorage("showRTT") private var showRTT = false
     @AppStorage("anyDown") private var anyDown = true
+    @AppStorage("repeatSound") private var repeatSound = true
+    @AppStorage("repeatEvery") private var repeatEvery = 30.0
+    @AppStorage("downSound") private var downSound = "Basso"
 
     var body: some View {
         Form {
@@ -605,11 +667,35 @@ struct SettingsView: View {
                         Text(l.title).tag(l)
                     }
                 }
+                Picker(tr("Theme", "Тема", "Тема"), selection: $model.theme) {
+                    ForEach(Theme.allCases) { t in
+                        Text(t.title).tag(t)
+                    }
+                }
                 Toggle(tr("macOS notifications on state change",
                           "Уведомления macOS при смене состояния",
                           "Сповіщення macOS при зміні стану"), isOn: $notify)
                 Toggle(tr("Sound on state change", "Звук при смене состояния", "Звук при зміні стану"),
                        isOn: $sound)
+                Picker(tr("Alarm sound", "Звук тревоги", "Звук тривоги"), selection: $downSound) {
+                    ForEach(["Basso", "Sosumi", "Funk", "Submarine", "Hero", "Glass", "Ping", "Tink"], id: \.self) { n in
+                        Text(n).tag(n)
+                    }
+                }
+                .disabled(!sound)
+                .onChange(of: downSound) { n in
+                    NSSound(named: NSSound.Name(n))?.play()
+                }
+                Toggle(tr("Repeat alarm while a host is down",
+                          "Повторять тревогу, пока хост недоступен",
+                          "Повторювати тривогу, поки хост недоступний"), isOn: $repeatSound)
+                    .disabled(!sound)
+                Picker(tr("Repeat every", "Повторять каждые", "Повторювати кожні"), selection: $repeatEvery) {
+                    ForEach([10.0, 30.0, 60.0, 120.0, 300.0], id: \.self) { v in
+                        Text("\(Int(v)) " + tr("s", "с", "с")).tag(v)
+                    }
+                }
+                .disabled(!sound || !repeatSound)
                 Toggle(tr("Show first host latency in the menu bar",
                           "Показывать задержку первого хоста в строке меню",
                           "Показувати затримку першого хоста в рядку меню"), isOn: $showRTT)
